@@ -50,7 +50,7 @@ export class CoopGame extends EventTarget {
   private lastStage = 0;
   private lastPhase = '';
   private preloadPromise?: Promise<void>;
-  private static readonly ASSET_VERSION = '1.4.0-animations';
+  private static readonly ASSET_VERSION = '1.5.0-difficulty';
 
   private readonly onClientMessage = (event: Event) => {
     const message = (event as CustomEvent).detail;

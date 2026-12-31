@@ -1,4 +1,4 @@
-import { DEFAULT_CONTINUES_PER_PLAYER, type CharacterId } from '../shared/campaign';
+import { DEFAULT_CONTINUES_PER_PLAYER, type CharacterId, type Difficulty } from '../shared/campaign';
 import { AuthoritativeSimulation } from '../shared/simulation';
 import { SIMULATION_HZ, SNAPSHOT_HZ, type PlayerInput, type PlayerSlot, type WorldSnapshot } from '../shared/protocol';
 
@@ -13,8 +13,9 @@ export class LocalCampaignClient extends EventTarget {
   private manualPaused = false;
   snapshot?: WorldSnapshot;
 
-  constructor(character: CharacterId) {
+  constructor(character: CharacterId, difficulty?: Difficulty) {
     super();
+    if (difficulty) this.simulation.setDifficulty(difficulty);
     this.simulation.addPlayer(this.slot, 'PLAYER');
     this.simulation.reserveCharacter(this.slot, character);
     this.simulation.setReady(this.slot, true);

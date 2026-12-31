@@ -1,3 +1,4 @@
+import type { Difficulty } from './shared/campaign';
 import './styles.css';
 import { AudioManager, type SfxId } from './audio/AudioManager';
 import { CoopLobby } from './online/CoopLobby';
@@ -13,7 +14,7 @@ type InstallPromptEvent = Event & { prompt: () => Promise<void>; userChoice: Pro
 type InputTarget = { setVirtualKey: (code: string, down: boolean) => void; resetInput: () => void };
 type CampaignClient = CoopClient | LocalCampaignClient;
 
-const VERSION = '1.4.0-animations';
+const VERSION = '1.5.0-difficulty';
 let installPrompt: InstallPromptEvent | null = null;
 const root = document.querySelector<HTMLDivElement>('#app');
 if (!root) throw new Error('Missing #app root');
@@ -206,9 +207,9 @@ const startCampaignGame = async (client: CampaignClient, startLocal = false) => 
   if (startLocal && client instanceof LocalCampaignClient) client.start();
 };
 
-const startLocalGame = async (character: CharacterId) => {
+const startLocalGame = async (character: CharacterId, difficulty: Difficulty) => {
   localClient?.stop();
-  localClient = new LocalCampaignClient(character);
+  localClient = new LocalCampaignClient(character, difficulty);
   await startCampaignGame(localClient, true);
 };
 
@@ -220,7 +221,7 @@ const startCoopGame = async (client: CoopClient) => {
 
 const workerEndpoint = window.location.origin;
 const coopLobby = new CoopLobby(coopScreen, { endpoint: workerEndpoint, onBack: () => void showMenu(), onStarted: client => void startCoopGame(client) });
-const soloLobby = new SoloLobby(coopScreen, () => void showMenu(), character => void startLocalGame(character));
+const soloLobby = new SoloLobby(coopScreen, () => void showMenu(), (character, difficulty) => void startLocalGame(character, difficulty));
 
 
 $('#game-menu').addEventListener('click', () => {

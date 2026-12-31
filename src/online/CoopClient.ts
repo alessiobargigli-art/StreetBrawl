@@ -1,3 +1,4 @@
+import type { Difficulty } from '../shared/campaign';
 import {
   PROTOCOL_VERSION,
   RECONNECT_WINDOW_MS,
@@ -20,6 +21,7 @@ export interface CoopLobbyState {
   room: string;
   hostSlot: PlayerSlot;
   continuesPerPlayer: number;
+  difficulty?: Difficulty;
   players: CoopLobbyPlayer[];
 }
 
@@ -244,7 +246,7 @@ export class CoopClient extends EventTarget {
 
   reserveCharacter(character: CharacterId) { this.send({ type: 'reserve-character', character }); }
   setReady(ready: boolean) { this.send({ type: 'ready', ready }); }
-  setContinues(continuesPerPlayer: number) { this.send({ type: 'settings', continuesPerPlayer }); }
+  setContinues(continuesPerPlayer: number, difficulty?: Difficulty) { this.send({ type: 'settings', continuesPerPlayer, difficulty }); }
   start() { this.send({ type: 'start' }); }
   setPaused(paused: boolean) { this.send({ type: 'pause', paused }); }
   sceneEnter(sceneId: string) { this.send({ type: 'scene-enter', sceneId }); }

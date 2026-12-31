@@ -64,5 +64,21 @@ export const STAGES: readonly StageDefinition[] = [
 ] as const;
 
 export const DEFAULT_CONTINUES_PER_PLAYER = 3;
+
+export type Difficulty = 'easy' | 'normal' | 'hard';
+export const DEFAULT_DIFFICULTY: Difficulty = 'normal';
+export interface DifficultyDefinition {
+  label: string;
+  damage: number;
+  health: number;
+  /** Extra ticks of warning before an enemy strike lands. */
+  warning: number;
+  attackers: number;
+}
+export const DIFFICULTIES: Readonly<Record<Difficulty, DifficultyDefinition>> = {
+  easy: { label: 'Facile', damage: 0.35, health: 0.8, warning: 5, attackers: 1 },
+  normal: { label: 'Normale', damage: 0.55, health: 1, warning: 0, attackers: 2 },
+  hard: { label: 'Difficile', damage: 0.85, health: 1.15, warning: -2, attackers: 3 },
+};
 export const MIN_CONTINUES_PER_PLAYER = 0;
 export const MAX_CONTINUES_PER_PLAYER = 9;

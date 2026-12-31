@@ -13,6 +13,9 @@ import {
   MAX_CONTINUES_PER_PLAYER,
   MIN_CONTINUES_PER_PLAYER,
   DEFAULT_CONTINUES_PER_PLAYER,
+  DEFAULT_DIFFICULTY,
+  DIFFICULTIES,
+  type Difficulty,
 } from '../../src/shared/campaign';
 import { AuthoritativeSimulation } from '../../src/shared/simulation';
 
@@ -48,7 +51,8 @@ function parseMessage(raw: string): ClientMessage | null {
     case 'ready':
       return typeof value.ready === 'boolean' ? value as unknown as ClientMessage : null;
     case 'settings':
-      return isFiniteNumber(value.continuesPerPlayer) && Number.isInteger(value.continuesPerPlayer)
+      return isFiniteNumber(value.continuesPerPlayer) && Number.isInteger(value.continuesPerPlayer) &&
+        (value.difficulty === undefined || (typeof value.difficulty === 'string' && Object.hasOwn(DIFFICULTIES, value.difficulty)))
         ? value as unknown as ClientMessage : null;
     case 'input':
       return Array.isArray(value.inputs) && value.inputs.length > 0 && value.inputs.length <= 16 && value.inputs.every(isInput)
@@ -75,6 +79,7 @@ export class GameRoom {
   private snapshotCounter = 0;
   private hostSlot: PlayerSlot = 0;
   private continuesPerPlayer = DEFAULT_CONTINUES_PER_PLAYER;
+  private difficulty: Difficulty = DEFAULT_DIFFICULTY;
   private manualPaused = false;
   private activeScene?: string;
   private sceneReady = new Set<PlayerSlot>();
@@ -161,6 +166,10 @@ export class GameRoom {
         }
         this.continuesPerPlayer = message.continuesPerPlayer;
         this.simulation.setDefaultContinues(this.continuesPerPlayer);
+        if (message.difficulty) {
+          this.difficulty = message.difficulty;
+          this.simulation.setDifficulty(this.difficulty);
+        }
         this.broadcastLobby();
         break;
       case 'start':
@@ -384,7 +393,7 @@ export class GameRoom {
 
   private broadcastLobby() {
     const players = this.simulation.state.players.map(({ slot, nickname, character, ready, connected }) => ({ slot, nickname, character, ready, connected }));
-    this.broadcast({ type: 'lobby', room: this.code, hostSlot: this.hostSlot, continuesPerPlayer: this.continuesPerPlayer, players });
+    this.broadcast({ type: 'lobby', room: this.code, hostSlot: this.hostSlot, continuesPerPlayer: this.continuesPerPlayer, difficulty: this.difficulty, players });
   }
 
   private broadcast(message: ServerMessage) {

@@ -1,4 +1,4 @@
-import type { CharacterId, StageId } from './campaign';
+import type { CharacterId, Difficulty, StageId } from './campaign';
 
 export const PROTOCOL_VERSION = 2;
 export const SIMULATION_HZ = 30;
@@ -82,7 +82,7 @@ export type ClientMessage =
   | { type: 'hello'; protocol: typeof PROTOCOL_VERSION; nickname: string; reconnectToken?: string }
   | { type: 'reserve-character'; character: CharacterId }
   | { type: 'ready'; ready: boolean }
-  | { type: 'settings'; continuesPerPlayer: number }
+  | { type: 'settings'; continuesPerPlayer: number; difficulty?: Difficulty }
   | { type: 'input'; inputs: PlayerInput[] }
   | { type: 'pause'; paused: boolean }
   | { type: 'scene-enter'; sceneId: string }
@@ -91,7 +91,7 @@ export type ClientMessage =
 
 export type ServerMessage =
   | { type: 'welcome'; protocol: typeof PROTOCOL_VERSION; room: RoomCode; slot: PlayerSlot; reconnectToken: string }
-  | { type: 'lobby'; room: RoomCode; hostSlot: PlayerSlot; continuesPerPlayer: number; players: Array<Pick<PlayerSnapshot, 'slot' | 'nickname' | 'character' | 'ready' | 'connected'>> }
+  | { type: 'lobby'; room: RoomCode; hostSlot: PlayerSlot; continuesPerPlayer: number; difficulty?: Difficulty; players: Array<Pick<PlayerSnapshot, 'slot' | 'nickname' | 'character' | 'ready' | 'connected'>> }
   | { type: 'scene'; sceneId: string; active: boolean; readySlots: PlayerSlot[]; revision: number }
   | WorldSnapshot
   | GameEvent
