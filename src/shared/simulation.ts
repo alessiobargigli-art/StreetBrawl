@@ -134,6 +134,7 @@ const ATTACKS = {
 
 // Contact tuning. Distances are world pixels, timings are 30 Hz ticks.
 const HIT_LANE = 40;
+const JUMP_TICKS = 21;
 const ENEMY_LANE = 30;
 const ENEMY_REACH = 100;
 const ENEMY_STAND = 82;
@@ -378,13 +379,14 @@ export class AuthoritativeSimulation {
 
     if (rt.queuedJump && rt.jumpTicks === 0 && !rt.attack) {
       rt.queuedJump = false;
-      rt.jumpTicks = 24;
+      rt.jumpTicks = JUMP_TICKS;
       this.setPlayerState(p, 'jump', 'jump');
     }
 
     if (rt.jumpTicks > 0) {
-      const elapsed = 24 - rt.jumpTicks;
-      p.z = Math.sin((elapsed / 24) * Math.PI);
+      // Parabola: fast off the ground, hang at the top, fast back down.
+      const t = (JUMP_TICKS - rt.jumpTicks + 1) / (JUMP_TICKS + 1);
+      p.z = 4 * t * (1 - t);
       rt.jumpTicks--;
     } else {
       p.z = 0;

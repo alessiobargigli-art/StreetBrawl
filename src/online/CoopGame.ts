@@ -13,9 +13,12 @@ type Frame = {
   pivot: { x: number; y: number };
 };
 type Anim = { frames: number[]; durationsMs: number[]; loop: boolean };
-type Atlas = { character: string; image?: string; atlasSize?: { w: number; h: number }; frames: Frame[]; animations: Record<string, Anim> };
-type AtlasKey = CharacterId | 'roxy' | 'switch' | 'rivet' | 'crane';
+type Atlas = { gait?: number[]; character: string; image?: string; atlasSize?: { w: number; h: number }; frames: Frame[]; animations: Record<string, Anim> };
+type AtlasKey = CharacterId | 'roxy' | 'switch' | 'rivet' | 'crane' | 'bruno' | 'dock-master';
 type EnemyAtlasKey = 'thug' | 'ripper' | 'heavy';
+const JUMP_HEIGHT = 96;
+/** World distance covered by one full walk cycle (two steps). */
+const STRIDE_PX = 150;
 type MovementKey = CharacterId | EnemyAtlasKey;
 type MovementManifest = { atlases: Record<MovementKey, Atlas> };
 type GameClient = Pick<CoopClient, 'slot' | 'sendInput' | 'addEventListener' | 'removeEventListener'> & { snapshot?: WorldSnapshot; activeScene?: string };
@@ -41,8 +44,9 @@ export class CoopGame extends EventTarget {
   private lastInputAt = 0;
   private images = new Map<string, HTMLImageElement>();
   private atlases = new Map<string, Atlas>();
-  private motion = new Map<string, { state: string; since: number; landed: boolean }>();
+  private motion = new Map<string, { state: string; since: number; landed: boolean; touchdown: number }>();
   private dust: Array<{ x: number; y: number; born: number; size: number }> = [];
+  private gaits = new Map<string, { x: number; y: number; at: number; distance: number }>();
   private impacts = new Map<string, { health: number; until: number }>();
   private movementAtlases = new Map<MovementKey, Atlas>();
   private enemyAtlases = new Map<EnemyAtlasKey, Atlas>();
@@ -50,7 +54,7 @@ export class CoopGame extends EventTarget {
   private lastStage = 0;
   private lastPhase = '';
   private preloadPromise?: Promise<void>;
-  private static readonly ASSET_VERSION = '1.5.0-difficulty';
+  private static readonly ASSET_VERSION = '1.6.0-boss-walk';
 
   private readonly onClientMessage = (event: Event) => {
     const message = (event as CustomEvent).detail;
@@ -184,12 +188,11 @@ export class CoopGame extends EventTarget {
   private async loadArt(onProgress?: (loaded: number, total: number) => void) {
     const legacy: Record<string, string> = {
       alex: '/assets/fighters/alex.svg', thug: '/assets/fighters/thug.svg', ripper: '/assets/fighters/ripper.svg',
-      bruno: '/assets/fighters/bruno.svg', 'dock-master': '/assets/fighters/dock-master.svg',
       stage1: '/assets/stages/stage1-street.svg', stage2: '/assets/stages/coop-stage2-market.svg',
       stage3: '/assets/stages/coop-stage3-train.svg', stage4: '/assets/stages/coop-stage4-depot.svg',
       stage5: '/assets/stages/coop-stage5-harbor.svg', stage6: '/assets/stages/coop-stage6-cargo.svg',
     };
-    const keys: AtlasKey[] = ['alex', 'matt', 'elisa', 'gaga', 'roxy', 'switch', 'rivet', 'crane'];
+    const keys: AtlasKey[] = ['alex', 'matt', 'elisa', 'gaga', 'roxy', 'switch', 'rivet', 'crane', 'bruno', 'dock-master'];
     const enemyKeys: EnemyAtlasKey[] = ['thug', 'ripper', 'heavy'];
     const movementKeys: MovementKey[] = ['alex', 'matt', 'elisa', 'gaga', 'thug', 'ripper', 'heavy'];
     const total = Object.keys(legacy).length + keys.length * 2 + enemyKeys.length * 2 + 1 + movementKeys.length;
@@ -200,7 +203,7 @@ export class CoopGame extends EventTarget {
       await this.loadImage(key, versioned(url)); done();
     }));
     await Promise.all(keys.map(async key => {
-      const dir = ['roxy', 'switch', 'rivet', 'crane'].includes(key) ? 'bosses' : 'coop';
+      const dir = ['roxy', 'switch', 'rivet', 'crane', 'bruno', 'dock-master'].includes(key) ? 'bosses' : 'coop';
       const jsonUrl = versioned(`/assets/fighters/${dir}/${key}.json`);
       const response = await fetch(jsonUrl, { cache: 'no-cache' });
       if (!response.ok) throw new Error(`Asset ${key}.json non disponibile (HTTP ${response.status})`);
@@ -462,25 +465,28 @@ export class CoopGame extends EventTarget {
     const key = player.character ?? 'alex';
     const ctx = this.ctx;
     ctx.save();
-    ctx.translate(x, y - z * 58);
+    ctx.translate(x, y);
+    ctx.save();
+    ctx.scale(1 - z * 0.35, 1 - z * 0.35);
     this.shadow();
+    ctx.restore();
+    ctx.strokeStyle = own ? '#fff3a0' : '#b7ffd0'; ctx.lineWidth = own ? 3 : 2;
+    ctx.beginPath(); ctx.ellipse(0, 4, 42, 12, 0, 0, Math.PI * 2); ctx.stroke();
+    ctx.translate(0, -z * JUMP_HEIGHT);
     const hit = this.impact(`player:${player.slot}`, player.health, now);
     ctx.save();
     if (hit) ctx.filter = 'brightness(2.1)';
     ctx.scale(player.facing, 1);
     const trail = this.animate(`player:${player.slot}`, player.state, player.action, player.actionStartedTick, player.slot, true, xw, y, now, snapshot);
-    const movementAnimation = player.state === 'jump' ? 'jump' : player.state === 'walk' ? 'walk' : null;
-    const movementDrawn = movementAnimation
-      ? this.drawMovementAtlas(key, movementAnimation, `player:${player.slot}`, now, 1.35, snapshot)
-      : false;
+    const movementDrawn = player.state === 'jump'
+      ? this.drawJump(key, player.actionStartedTick, now, snapshot)
+      : player.state === 'walk' && this.drawMovementAtlas(key, 'walk', `player:${player.slot}`, now, 1.35, snapshot, xw, y);
     if (!movementDrawn && !this.drawAtlas(key, player.state, player.action, player.actionStartedTick, now, 1.35, snapshot)) {
       this.drawLegacy('alex', player.state, player.action, player.actionStartedTick, now, snapshot);
     }
     if (trail) this.swing(player.action, trail);
     ctx.restore();
     if (hit) this.spark(0, -92);
-    ctx.strokeStyle = own ? '#fff3a0' : '#b7ffd0'; ctx.lineWidth = own ? 3 : 2;
-    ctx.beginPath(); ctx.ellipse(0, 4, 42, 12, 0, 0, Math.PI * 2); ctx.stroke();
     ctx.fillStyle = '#fff'; ctx.font = 'bold 14px system-ui'; ctx.textAlign = 'center';
     ctx.fillText(`${own ? '▶ ' : ''}${CHARACTERS[key].name}`, 0, -168);
     ctx.restore();
@@ -492,10 +498,14 @@ export class CoopGame extends EventTarget {
     const x = xw - camera;
     const bossName = enemy.kind.startsWith('boss:') ? enemy.kind.slice(5).toLowerCase().replace(/\s+/g, '-') : '';
     const ctx = this.ctx;
+    // Bruno and Dock Master borrow the heavy art, so they are drawn bigger to read as bosses.
+    const bigBoss = bossName === 'bruno' || bossName === 'dock-master';
+    const bossScale = bossName === 'bruno' ? 1.55 : bossName === 'dock-master' ? 1.7 : 1.4;
+    const barY = bigBoss ? -129 * bossScale - 14 : -166;
     ctx.save();
     ctx.translate(x, y);
     this.shadow();
-    if (enemy.state === 'windup') this.warning('!', 0, -192);
+    if (enemy.state === 'windup') this.warning('!', 0, barY - 26);
     const struck = this.impact(`enemy:${enemy.id}`, enemy.health, now);
     ctx.save();
     if (struck) {
@@ -504,29 +514,29 @@ export class CoopGame extends EventTarget {
     }
     ctx.scale(enemy.facing, 1);
     if (enemy.health <= 0) ctx.globalAlpha = 0.35 + 0.35 * Math.abs(Math.sin(now / 45));
-    const trail = this.animate(`enemy:${enemy.id}`, enemy.state, enemy.action, enemy.actionStartedTick, enemy.id, !!bossName, xw, y, now, snapshot);
-    let imported = (['roxy', 'switch', 'rivet', 'crane'] as string[]).includes(bossName) &&
-      this.drawAtlas(bossName, enemy.state, enemy.action, enemy.actionStartedTick, now, 1.4, snapshot);
+    const trail = this.animate(`enemy:${enemy.id}`, enemy.state, enemy.action, enemy.actionStartedTick, enemy.id, !!bossName && !bigBoss, xw, y, now, snapshot);
+    let imported = !!bossName &&
+      this.drawAtlas(bossName, enemy.state, enemy.action, enemy.actionStartedTick, now, bossScale, snapshot);
     if (!enemy.kind.startsWith('boss:')) {
       const enemyKey: EnemyAtlasKey = enemy.kind === 'ripper' ? 'ripper' : enemy.kind === 'heavy' ? 'heavy' : 'thug';
       const walking = enemy.state === 'walk' || enemy.state.startsWith('entering');
       // Enemy art is taller than hero art: scale mooks down so eye levels (and hits) line up.
       const size = enemyKey === 'heavy' ? 1.35 : 1.2;
-      imported = (walking && this.drawMovementAtlas(enemyKey, 'walk', `enemy:${enemy.id}`, now, size, snapshot))
+      imported = (walking && this.drawMovementAtlas(enemyKey, 'walk', `enemy:${enemy.id}`, now, size, snapshot, xw, y))
         || this.drawEnemyAtlas(enemyKey, enemy.state, enemy.action, enemy.actionStartedTick, now, size, snapshot);
     }
     if (!imported) {
-      const key = enemy.kind.startsWith('boss:') ? (bossName === 'dock-master' ? 'dock-master' : 'bruno') : enemy.kind === 'ripper' ? 'ripper' : 'thug';
+      const key = enemy.kind === 'ripper' ? 'ripper' : 'thug';
       this.drawLegacy(key, enemy.state, enemy.action, enemy.actionStartedTick, now, snapshot);
     }
     if (trail) this.swing(enemy.action, trail);
     ctx.restore();
     if (struck) this.spark(-enemy.facing * -8, -92);
-    ctx.fillStyle = '#111'; ctx.fillRect(-35, -166, 70, 7);
+    ctx.fillStyle = '#111'; ctx.fillRect(-35, barY, 70, 7);
     ctx.fillStyle = enemy.kind.startsWith('boss:') ? '#e33' : '#f07878';
-    ctx.fillRect(-34, -165, 68 * Math.max(0, enemy.health / enemy.maxHealth), 5);
+    ctx.fillRect(-34, barY + 1, 68 * Math.max(0, enemy.health / enemy.maxHealth), 5);
     ctx.fillStyle = '#fff'; ctx.font = 'bold 12px system-ui'; ctx.textAlign = 'center';
-    ctx.fillText(enemy.kind.startsWith('boss:') ? enemy.kind.slice(5).toUpperCase() : enemy.kind.toUpperCase(), 0, -174);
+    ctx.fillText(enemy.kind.startsWith('boss:') ? enemy.kind.slice(5).toUpperCase() : enemy.kind.toUpperCase(), 0, barY - 8);
     ctx.restore();
   }
 
@@ -564,7 +574,7 @@ export class CoopGame extends EventTarget {
     const idleClock = state === 'idle' ? now : ms;
     const previous = this.motion.get(key);
     const changed = previous?.state !== state;
-    const track = changed ? { state, since: now, landed: false } : previous!;
+    const track = changed ? { state, since: now, landed: false, touchdown: previous?.state === 'jump' ? now : 0 } : previous!;
     if (changed && previous?.state === 'jump') this.puff(worldX, worldY, now, 1);
     if ((state === 'down' || state === 'ko') && !track.landed && ms >= LANDING_MS) {
       track.landed = true;
@@ -575,7 +585,8 @@ export class CoopGame extends EventTarget {
       this.puff(worldX, worldY, now, 0.45);
     }
     this.motion.set(key, track);
-    const pose = poseFor(state, action, idleClock, seed, lying);
+    const landing = now - track.touchdown < 140;
+    const pose = landing ? poseFor('land', action, now - track.touchdown, seed, lying) : poseFor(state, action, idleClock, seed, lying);
     this.ctx.translate(pose.dx, pose.dy);
     this.ctx.rotate(pose.rot);
     this.ctx.scale(pose.sx, pose.sy);
@@ -694,9 +705,10 @@ export class CoopGame extends EventTarget {
     return true;
   }
 
-  private drawMovementAtlas(key: MovementKey, animationName: 'walk' | 'jump', clockKey: string, now: number, scale: number, snapshot: WorldSnapshot) {
+  private drawMovementAtlas(key: MovementKey, animationName: 'walk' | 'jump', clockKey: string, now: number, scale: number, snapshot: WorldSnapshot, worldX = 0, worldY = 0) {
     const atlas = this.movementAtlases.get(key);
     if (!atlas) return false;
+    if (animationName === 'walk') return this.drawGait(key, atlas, clockKey, now, scale, worldX, worldY);
     const animation = atlas.animations[animationName];
     if (!animation) return false;
     // Movement animation uses a renderer-local monotonic clock. Network snapshot jitter must
@@ -714,6 +726,40 @@ export class CoopGame extends EventTarget {
       }
     }
     return this.drawMovementFrame(key, frameIndex, scale);
+  }
+
+  private drawJump(key: MovementKey, startedTick: number, now: number, snapshot: WorldSnapshot) {
+    const atlas = this.movementAtlases.get(key);
+    if (!atlas) return false;
+    const interpolation = snapshot.phase === 'paused' ? 0 : Math.max(0, now - this.latestAt);
+    const ms = Math.max(0, snapshot.tick - startedTick) * (1000 / SIMULATION_HZ) + interpolation;
+    const gait = atlas.gait ?? [0, 1, 2, 3, 4, 5, 6, 7];
+    // Stretched stride leaving and meeting the ground, tucked at the top.
+    const frame = ms < 160 ? gait[0] : ms < 520 ? 8 : gait[4];
+    const tilt = ms < 160 ? -0.1 : ms < 520 ? 0.06 : 0.1;
+    this.ctx.save();
+    this.ctx.rotate(tilt);
+    const drawn = this.drawMovementFrame(key, frame, 1.35);
+    this.ctx.restore();
+    return drawn;
+  }
+
+  private drawGait(key: MovementKey, atlas: Atlas, clockKey: string, now: number, scale: number, worldX: number, worldY: number) {
+    let step = this.gaits.get(clockKey);
+    // A gap in drawing means the fighter stopped or did something else: start a fresh stride.
+    if (!step || now - step.at > 120) step = { x: worldX, y: worldY, at: now, distance: 0 };
+    step.distance += Math.min(20, Math.hypot(worldX - step.x, worldY - step.y));
+    step.x = worldX; step.y = worldY; step.at = now;
+    this.gaits.set(clockKey, step);
+    const order = atlas.gait ?? atlas.animations.walk?.frames ?? [0];
+    const phase = (step.distance / STRIDE_PX) % 1;
+    const lift = (1 - Math.cos(phase * Math.PI * 4)) / 2;
+    this.ctx.save();
+    this.ctx.translate(0, -5 * lift);
+    this.ctx.rotate(0.03 - 0.02 * lift);
+    const drawn = this.drawMovementFrame(key, order[Math.floor(phase * order.length)] ?? 0, scale);
+    this.ctx.restore();
+    return drawn;
   }
 
   private drawEnemyAtlas(key: EnemyAtlasKey, state: string, action: string, actionStartedTick: number, now: number, scale: number, snapshot: WorldSnapshot) {

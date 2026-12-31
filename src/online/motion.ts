@@ -64,9 +64,13 @@ export function poseFor(state: string, action: string, ms: number, seed: number,
     p.dx = lying ? 0 : -26 * k;
     p.sy = 1 - 0.14 * k;
   } else if (state === 'jump') {
-    const k = 1 - clamp(ms / 260);
+    const k = 1 - clamp(ms / 200);
     p.sy = 1 + 0.12 * k;
     p.sx = 1 - 0.08 * k;
+  } else if (state === 'land') {
+    const k = 1 - clamp(ms / 140);
+    p.sy = 1 - 0.16 * k;
+    p.sx = 1 + 0.12 * k;
   }
   return p;
 }
