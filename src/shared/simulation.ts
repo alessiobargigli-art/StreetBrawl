@@ -71,6 +71,7 @@ type AttackRuntime = {
   kind: 'punch' | 'kick';
   tick: number;
   hitEnemyIds: Set<number>;
+  finisher?: boolean;
 };
 
 type PlayerRuntime = {
@@ -84,6 +85,10 @@ type PlayerRuntime = {
   downTicks: number;
   getupTicks: number;
   invulnTicks: number;
+  combo?: number;
+  comboUntil?: number;
+  hitStop?: number;
+  knockVx?: number;
 };
 
 type EnemyRuntime = {
@@ -97,6 +102,11 @@ type EnemyRuntime = {
   move?: string;
   hurtTicks: number;
   moveHits: Set<PlayerSlot>;
+  windupTicks?: number;
+  strikeTicks?: number;
+  downTicks?: number;
+  getupTicks?: number;
+  knockVx?: number;
 };
 
 const DT = 1 / 30;
@@ -112,9 +122,26 @@ const ENTRY_MARGIN = 140;
 const EMPTY: HeldInput = { moveX: 0, moveY: 0, punch: false, kick: false, jump: false };
 
 const ATTACKS = {
-  punch: { duration: 11, impactStart: 4, impactEnd: 5, range: 76, damage: 9, knockback: 10 },
-  kick: { duration: 16, impactStart: 6, impactEnd: 8, range: 94, damage: 13, knockback: 18 },
+  punch: { duration: 11, impactStart: 3, impactEnd: 5, range: 90, damage: 9, knockback: 7 },
+  kick: { duration: 16, impactStart: 5, impactEnd: 8, range: 108, damage: 13, knockback: 12 },
 } as const;
+
+// Contact tuning. Distances are world pixels, timings are 30 Hz ticks.
+const HIT_LANE = 40;
+const ENEMY_LANE = 30;
+const ENEMY_REACH = 100;
+const ENEMY_STAND = 82;
+const BODY_GAP = 62;
+const MAX_ATTACKERS = 2;
+const MAX_TARGETS_PER_HIT = 3;
+const WINDUP_TICKS = 9;
+const STRIKE_TICKS = 8;
+const HITSTUN_TICKS = 11;
+const ENEMY_DOWN_TICKS = 26;
+const ENEMY_GETUP_TICKS = 10;
+const DEATH_TICKS = 18;
+const HITSTOP_TICKS = 2;
+const COMBO_WINDOW = 18;
 
 export class AuthoritativeSimulation {
   readonly state: SimulationState;
@@ -242,6 +269,7 @@ export class AuthoritativeSimulation {
     this.constrainCoopParty();
     this.spawnEncounters();
     this.tickEnemies();
+    this.separateBodies();
     this.resolvePlayerAttacks();
     this.removeDefeated();
     this.updateCamera();
@@ -281,6 +309,10 @@ export class AuthoritativeSimulation {
     const rt = this.players.get(p.slot) ?? this.newPlayerRuntime();
     this.players.set(p.slot, rt);
     if (rt.invulnTicks > 0) rt.invulnTicks--;
+    if (rt.knockVx) {
+      p.x = Math.max(this.state.cameraX, p.x + rt.knockVx);
+      rt.knockVx = Math.abs(rt.knockVx) < 1 ? 0 : rt.knockVx * 0.7;
+    }
 
     if (rt.downTicks > 0) {
       rt.downTicks--;
@@ -305,8 +337,15 @@ export class AuthoritativeSimulation {
 
     if (rt.hurtTicks > 0) {
       rt.hurtTicks--;
+      rt.jumpTicks = 0;
+      p.z = 0;
       this.setPlayerState(p, 'hurt', 'hurt');
       if (rt.hurtTicks === 0) this.setPlayerState(p, 'idle', 'idle');
+      return;
+    }
+
+    if (rt.hitStop) {
+      rt.hitStop--;
       return;
     }
 
@@ -328,7 +367,9 @@ export class AuthoritativeSimulation {
       const kind: 'punch' | 'kick' = rt.queuedKick ? 'kick' : 'punch';
       rt.queuedPunch = false;
       rt.queuedKick = false;
-      rt.attack = { id: this.nextAttackId++, kind, tick: 0, hitEnemyIds: new Set<number>() };
+      if (this.state.tick > (rt.comboUntil ?? 0)) rt.combo = 0;
+      const finisher = (rt.combo ?? 0) >= 2;
+      rt.attack = { id: this.nextAttackId++, kind, tick: 0, hitEnemyIds: new Set<number>(), finisher };
       this.setPlayerState(p, 'attack', kind);
     }
 
@@ -346,7 +387,9 @@ export class AuthoritativeSimulation {
       rt.attack.tick++;
       this.setPlayerState(p, 'attack', rt.attack.kind);
       const spec = ATTACKS[rt.attack.kind];
-      if (rt.attack.tick >= spec.duration) {
+      // A landed hit can be cancelled into the next one, so combos flow.
+      const cancel = rt.attack.tick > spec.impactEnd && rt.attack.hitEnemyIds.size > 0 && (rt.queuedPunch || rt.queuedKick);
+      if (rt.attack.tick >= spec.duration || cancel) {
         rt.attack = undefined;
         if (p.z > 0) this.setPlayerState(p, 'jump', 'jump');
         else if (rt.input.moveX || rt.input.moveY) this.setPlayerState(p, 'walk', 'walk');
@@ -487,29 +530,108 @@ export class AuthoritativeSimulation {
         this.setEnemyState(enemy, 'walk', 'walk');
       }
 
+      if (this.tickReaction(enemy, rt)) continue;
+
       const players = this.state.players.filter(p => p.connected && p.state !== 'ko' && p.state !== 'down');
       if (!players.length) continue;
       if (enemy.kind.startsWith('boss:') && this.tickBoss(enemy, rt, players)) continue;
 
       let target = players[0];
       for (const p of players) if (this.dist(enemy, p) < this.dist(enemy, target)) target = p;
+
+      // Telegraphed strike: the hit lands at the end of the windup and only if still in reach.
+      if (rt.windupTicks) {
+        if (--rt.windupTicks === 0) {
+          rt.strikeTicks = STRIKE_TICKS;
+          this.setEnemyState(enemy, 'attack', 'attack');
+          for (const p of players) {
+            const ahead = (p.x - enemy.x) * enemy.facing;
+            if (ahead > -10 && ahead <= ENEMY_REACH && Math.abs(p.y - enemy.y) <= ENEMY_LANE) {
+              this.damagePlayer(p.slot, enemy.kind === 'heavy' ? 12 : 7, enemy.facing);
+            }
+          }
+        }
+        continue;
+      }
+      if (rt.strikeTicks) {
+        rt.strikeTicks--;
+        continue;
+      }
+
       const dx = target.x - enemy.x;
       const dy = target.y - enemy.y;
-      const distance = this.dist(enemy, target);
       if (Math.abs(dx) > 2) enemy.facing = dx > 0 ? 1 : -1;
+      const inReach = Math.abs(dx) <= ENEMY_REACH - 8 && Math.abs(dy) <= ENEMY_LANE - 8;
 
-      if (distance > 76) {
-        const len = Math.hypot(dx, dy) || 1;
-        enemy.x += (dx / len) * ENEMY_SPEED * DT;
-        enemy.y += (dy / len) * ENEMY_SPEED * 0.72 * DT;
+      if (inReach && rt.attackCooldown === 0 && this.attackers() < MAX_ATTACKERS) {
+        rt.attackCooldown = enemy.kind === 'ripper' ? 30 : enemy.kind === 'heavy' ? 46 : 36;
+        rt.windupTicks = enemy.kind === 'heavy' ? WINDUP_TICKS + 5 : WINDUP_TICKS;
+        this.setEnemyState(enemy, 'windup', 'windup');
+        continue;
+      }
+
+      // Walk to a spot beside the target, not on top of it.
+      const goalX = target.x - (Math.sign(dx) || 1) * ENEMY_STAND;
+      const mx = goalX - enemy.x;
+      const len = Math.hypot(mx, dy);
+      if (!inReach && len > 6) {
+        const speed = ENEMY_SPEED * (enemy.kind === 'ripper' ? 1.2 : enemy.kind === 'heavy' ? 0.8 : 1) * DT;
+        enemy.x += (mx / len) * Math.min(speed, Math.abs(mx) || speed);
+        enemy.y += (dy / len) * speed * 0.85;
         enemy.y = Math.max(LANE_TOP, Math.min(LANE_BOTTOM, enemy.y));
         this.setEnemyState(enemy, 'walk', 'walk');
-      } else if (rt.attackCooldown === 0) {
-        rt.attackCooldown = 38;
-        this.setEnemyState(enemy, 'attack', 'attack');
-        this.damagePlayer(target.slot, enemy.kind === 'heavy' ? 11 : 7);
-      } else if (enemy.state !== 'hurt') {
+      } else {
         this.setEnemyState(enemy, 'idle', 'idle');
+      }
+    }
+  }
+
+  /** Knockback, hitstun, knockdown and death. Returns true while the enemy cannot act. */
+  private tickReaction(enemy: SimEnemy, rt: EnemyRuntime) {
+    if (rt.knockVx) {
+      enemy.x += rt.knockVx;
+      rt.knockVx = Math.abs(rt.knockVx) < 1 ? 0 : rt.knockVx * 0.72;
+    }
+    if (enemy.kind.startsWith('boss:')) return false;
+    if (rt.downTicks) {
+      if (--rt.downTicks === 0 && enemy.health > 0) rt.getupTicks = ENEMY_GETUP_TICKS;
+      return true;
+    }
+    if (rt.getupTicks) {
+      rt.getupTicks--;
+      this.setEnemyState(enemy, 'getup', 'getup');
+      return true;
+    }
+    if (rt.hurtTicks) {
+      rt.hurtTicks--;
+      return true;
+    }
+    return false;
+  }
+
+  private attackers() {
+    let count = 0;
+    for (const rt of this.enemyRuntime.values()) if (rt.windupTicks) count++;
+    return count;
+  }
+
+  private separateBodies() {
+    const solid = this.state.enemies.filter(e => e.health > 0 && e.state !== 'down' && !e.state.startsWith('entering'));
+    for (let i = 0; i < solid.length; i++) {
+      const a = solid[i];
+      for (let j = i + 1; j < solid.length; j++) {
+        const b = solid[j];
+        const dx = b.x - a.x;
+        if (Math.abs(a.y - b.y) >= 30 || Math.abs(dx) >= BODY_GAP) continue;
+        const push = Math.min(4, (BODY_GAP - Math.abs(dx)) / 2) * (Math.sign(dx) || 1);
+        a.x -= push;
+        b.x += push;
+      }
+      for (const p of this.state.players) {
+        if (!p.connected || p.state === 'ko' || p.state === 'down' || p.z > 0.3) continue;
+        const dx = a.x - p.x;
+        if (Math.abs(a.y - p.y) >= 30 || Math.abs(dx) >= BODY_GAP) continue;
+        a.x += Math.min(6, BODY_GAP - Math.abs(dx)) * (Math.sign(dx) || p.facing);
       }
     }
   }
@@ -633,43 +755,63 @@ export class AuthoritativeSimulation {
 
       const stats = p.character ? CHARACTERS[p.character] : CHARACTERS.alex;
       const range = spec.range + stats.reach * 7;
-      let target: SimEnemy | undefined;
-      let best = Infinity;
-      for (const enemy of this.state.enemies) {
-        const ert = this.enemyRuntime.get(enemy.id);
-        if (!ert || ert.hitCooldown > 0 || enemy.state.startsWith('entering') || attack.hitEnemyIds.has(enemy.id)) continue;
-        const dx = enemy.x - p.x;
-        if (dx * p.facing < -8 || Math.abs(dx) > range) continue;
-        const laneDistance = Math.abs(enemy.y - p.y) * 1.6;
-        if (laneDistance > 72) continue;
-        const distance = Math.hypot(dx, laneDistance);
-        if (distance < best) {
-          best = distance;
-          target = enemy;
-        }
+      const targets = this.state.enemies
+        .filter(enemy => {
+          const ert = this.enemyRuntime.get(enemy.id);
+          if (!ert || enemy.health <= 0 || ert.hitCooldown > 0 || ert.downTicks || ert.getupTicks) return false;
+          if (enemy.state.startsWith('entering') || attack.hitEnemyIds.has(enemy.id)) return false;
+          const ahead = (enemy.x - p.x) * p.facing;
+          return ahead >= -20 && ahead <= range && Math.abs(enemy.y - p.y) <= HIT_LANE;
+        })
+        .sort((a, b) => Math.abs(a.x - p.x) - Math.abs(b.x - p.x))
+        .slice(0, MAX_TARGETS_PER_HIT - attack.hitEnemyIds.size);
+      if (!targets.length) continue;
+
+      if (!attack.hitEnemyIds.size) {
+        rt.hitStop = HITSTOP_TICKS;
+        rt.combo = attack.finisher ? 0 : (rt.combo ?? 0) + 1;
+        rt.comboUntil = this.state.tick + spec.duration + COMBO_WINDOW;
       }
 
-      if (!target) continue;
-      attack.hitEnemyIds.add(target.id);
-      const damage = spec.damage + stats.power * 2;
-      target.health = Math.max(0, target.health - damage);
-      const ert = this.enemyRuntime.get(target.id)!;
-      ert.hitCooldown = 8;
-      target.x += p.facing * spec.knockback;
-      if (target.kind.startsWith('boss:')) {
-        if (ert.bossPhase === 'idle') {
-          ert.hurtTicks = 5;
+      for (const target of targets) {
+        attack.hitEnemyIds.add(target.id);
+        const damage = Math.round((spec.damage + stats.power * 2) * (attack.finisher ? 1.5 : 1));
+        target.health = Math.max(0, target.health - damage);
+        const ert = this.enemyRuntime.get(target.id)!;
+        ert.hitCooldown = 8;
+        if (target.kind.startsWith('boss:')) {
+          ert.knockVx = p.facing * spec.knockback * 0.35;
+          if (ert.bossPhase === 'idle') {
+            ert.hurtTicks = 5;
+            this.setEnemyState(target, 'hurt', 'hurt');
+          }
+          continue;
+        }
+        const knockdown = attack.finisher || target.health <= 0;
+        // Heavies shrug off normal hits while winding up: only a finisher stops them.
+        if (!knockdown && target.kind === 'heavy' && ert.windupTicks) continue;
+        ert.windupTicks = 0;
+        ert.strikeTicks = 0;
+        ert.getupTicks = 0;
+        ert.knockVx = p.facing * spec.knockback * (knockdown ? 1.8 : 1) * (target.kind === 'heavy' ? 0.6 : 1);
+        if (knockdown) {
+          ert.hurtTicks = 0;
+          ert.downTicks = target.health <= 0 ? DEATH_TICKS : ENEMY_DOWN_TICKS;
+          this.setEnemyState(target, 'down', 'down');
+        } else {
+          ert.hurtTicks = HITSTUN_TICKS;
+          target.actionStartedTick = this.state.tick;
           this.setEnemyState(target, 'hurt', 'hurt');
         }
-      } else {
-        this.setEnemyState(target, target.health > 0 ? 'hurt' : 'down', target.health > 0 ? 'hurt' : 'down');
       }
     }
   }
 
   private removeDefeated() {
-    for (const enemy of this.state.enemies) if (enemy.health <= 0) this.enemyRuntime.delete(enemy.id);
-    this.state.enemies = this.state.enemies.filter(enemy => enemy.health > 0);
+    const gone = (e: SimEnemy) => e.health <= 0 && (e.kind.startsWith('boss:') || !this.enemyRuntime.get(e.id)?.downTicks);
+    const dead = new Set(this.state.enemies.filter(gone).map(e => e.id));
+    for (const id of dead) this.enemyRuntime.delete(id);
+    this.state.enemies = this.state.enemies.filter(e => !dead.has(e.id));
   }
 
   private updateCamera() {
@@ -705,7 +847,7 @@ export class AuthoritativeSimulation {
     if (connected.length && connected.every(p => p.state === 'ko')) this.state.phase = 'game-over';
   }
 
-  damagePlayer(slot: PlayerSlot, damage: number) {
+  damagePlayer(slot: PlayerSlot, damage: number, from: Facing | 0 = 0) {
     const p = this.state.players.find(player => player.slot === slot);
     const rt = this.players.get(slot);
     if (!p || !rt || p.state === 'ko' || p.state === 'down' || p.state === 'getup' || rt.invulnTicks > 0 || p.z > 0.68) return;
@@ -718,6 +860,9 @@ export class AuthoritativeSimulation {
     rt.input = { ...EMPTY };
     if (p.health > 0) {
       rt.hurtTicks = 9;
+      rt.invulnTicks = 18;
+      rt.knockVx = from * 9;
+      rt.combo = 0;
       this.setPlayerState(p, 'hurt', 'hurt');
       return;
     }
@@ -777,6 +922,10 @@ export class AuthoritativeSimulation {
       rt.hurtTicks = 0;
       rt.downTicks = 0;
       rt.getupTicks = 0;
+      rt.combo = 0;
+      rt.comboUntil = 0;
+      rt.hitStop = 0;
+      rt.knockVx = 0;
       this.players.set(p.slot, rt);
     }
   }

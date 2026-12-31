@@ -44,3 +44,37 @@ test('continue path enters down and cannot retain an attack', () => {
   for (let i = 0; i < 31; i++) sim.tick();
   assert.ok(['getup', 'idle'].includes(sim.state.players[0].state));
 });
+
+function duel() {
+  const sim = started(0);
+  const p = sim.state.players[0];
+  sim.spawnEnemy('thug', p.x + 80, p.y);
+  const enemy = sim.state.enemies[0];
+  enemy.state = 'idle';
+  return { sim, p, enemy };
+}
+
+test('enemy hits only after a visible windup, and can be dodged', () => {
+  const { sim, p } = duel();
+  sim.players.get(0).invulnTicks = 0;
+  for (let i = 0; i < 35; i++) sim.tick();
+  assert.equal(p.health, 100);
+  assert.equal(sim.state.enemies[0].state, 'windup');
+  p.y -= 70;
+  for (let i = 0; i < 12; i++) sim.tick();
+  assert.equal(p.health, 100);
+});
+
+test('a hit stuns the enemy and the third one knocks it down', () => {
+  const { sim, enemy } = duel();
+  enemy.health = 200;
+  const rt = sim.players.get(0);
+  const punch = () => { rt.queuedPunch = true; for (let i = 0; i < 14; i++) sim.tick(); };
+  rt.queuedPunch = true;
+  for (let i = 0; i < 6; i++) sim.tick();
+  assert.equal(enemy.state, 'hurt');
+  for (let i = 0; i < 8; i++) sim.tick();
+  punch();
+  punch();
+  assert.equal(enemy.state, 'down');
+});

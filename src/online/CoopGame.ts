@@ -40,13 +40,14 @@ export class CoopGame extends EventTarget {
   private lastInputAt = 0;
   private images = new Map<string, HTMLImageElement>();
   private atlases = new Map<string, Atlas>();
+  private impacts = new Map<string, { health: number; until: number }>();
   private movementAtlases = new Map<MovementKey, Atlas>();
   private enemyAtlases = new Map<EnemyAtlasKey, Atlas>();
   private animationClocks = new Map<string, { state: string; elapsed: number; lastAt: number }>();
   private lastStage = 0;
   private lastPhase = '';
   private preloadPromise?: Promise<void>;
-  private static readonly ASSET_VERSION = '1.2.5';
+  private static readonly ASSET_VERSION = '1.3.0-combat-feel';
 
   private readonly onClientMessage = (event: Event) => {
     const message = (event as CustomEvent).detail;
@@ -459,7 +460,9 @@ export class CoopGame extends EventTarget {
     ctx.save();
     ctx.translate(x, y - z * 58);
     this.shadow();
+    const hit = this.impact(`player:${player.slot}`, player.health, now);
     ctx.save();
+    if (hit) ctx.filter = 'brightness(2.1)';
     ctx.scale(player.facing, 1);
     const movementAnimation = player.state === 'jump' ? 'jump' : player.state === 'walk' ? 'walk' : null;
     const movementDrawn = movementAnimation
@@ -469,6 +472,7 @@ export class CoopGame extends EventTarget {
       this.drawLegacy('alex', player.state, player.action, player.actionStartedTick, now, snapshot);
     }
     ctx.restore();
+    if (hit) this.spark(0, -92);
     ctx.strokeStyle = own ? '#fff3a0' : '#b7ffd0'; ctx.lineWidth = own ? 3 : 2;
     ctx.beginPath(); ctx.ellipse(0, 4, 42, 12, 0, 0, Math.PI * 2); ctx.stroke();
     ctx.fillStyle = '#fff'; ctx.font = 'bold 14px system-ui'; ctx.textAlign = 'center';
@@ -485,24 +489,62 @@ export class CoopGame extends EventTarget {
     ctx.save();
     ctx.translate(x, y);
     this.shadow();
+    if (enemy.state === 'windup') this.warning('!', 0, -192);
+    const struck = this.impact(`enemy:${enemy.id}`, enemy.health, now);
     ctx.save();
+    if (struck) {
+      ctx.translate(Math.sin(now / 12) * 4, 0);
+      ctx.filter = 'brightness(2.1)';
+    }
     ctx.scale(enemy.facing, 1);
     let imported = (['roxy', 'switch', 'rivet', 'crane'] as string[]).includes(bossName) &&
       this.drawAtlas(bossName, enemy.state, enemy.action, enemy.actionStartedTick, now, 1.4, snapshot);
     if (!enemy.kind.startsWith('boss:')) {
       const enemyKey: EnemyAtlasKey = enemy.kind === 'ripper' ? 'ripper' : enemy.kind === 'heavy' ? 'heavy' : 'thug';
-      imported = this.drawEnemyAtlas(enemyKey, enemy.state, enemy.action, enemy.actionStartedTick, now, 1.4, snapshot);
+      const walking = enemy.state === 'walk' || enemy.state.startsWith('entering');
+      // Enemy art is taller than hero art: scale mooks down so eye levels (and hits) line up.
+      const size = enemyKey === 'heavy' ? 1.35 : 1.2;
+      imported = (walking && this.drawMovementAtlas(enemyKey, 'walk', `enemy:${enemy.id}`, now, size, snapshot))
+        || this.drawEnemyAtlas(enemyKey, enemy.state, enemy.action, enemy.actionStartedTick, now, size, snapshot);
     }
     if (!imported) {
       const key = enemy.kind.startsWith('boss:') ? (bossName === 'dock-master' ? 'dock-master' : 'bruno') : enemy.kind === 'ripper' ? 'ripper' : 'thug';
       this.drawLegacy(key, enemy.state, enemy.action, enemy.actionStartedTick, now, snapshot);
     }
     ctx.restore();
+    if (struck) this.spark(-enemy.facing * -8, -92);
     ctx.fillStyle = '#111'; ctx.fillRect(-35, -166, 70, 7);
     ctx.fillStyle = enemy.kind.startsWith('boss:') ? '#e33' : '#f07878';
     ctx.fillRect(-34, -165, 68 * Math.max(0, enemy.health / enemy.maxHealth), 5);
     ctx.fillStyle = '#fff'; ctx.font = 'bold 12px system-ui'; ctx.textAlign = 'center';
     ctx.fillText(enemy.kind.startsWith('boss:') ? enemy.kind.slice(5).toUpperCase() : enemy.kind.toUpperCase(), 0, -174);
+    ctx.restore();
+  }
+
+  /** True for a short moment after health drops: drives flash and hit spark. */
+  private impact(key: string, health: number, now: number) {
+    const last = this.impacts.get(key);
+    const until = last && health < last.health ? now + 120 : last?.until ?? 0;
+    this.impacts.set(key, { health, until });
+    return now < until;
+  }
+
+  private spark(x: number, y: number) {
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.fillStyle = '#fff3a0';
+    ctx.strokeStyle = '#ff7a2f';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    for (let i = 0; i < 16; i++) {
+      const radius = i % 2 ? 9 : 26;
+      const angle = (i / 16) * Math.PI * 2;
+      ctx.lineTo(Math.cos(angle) * radius, Math.sin(angle) * radius);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
     ctx.restore();
   }
 
@@ -561,7 +603,10 @@ export class CoopGame extends EventTarget {
     // scale and center while the eight walk in-betweens cycle.
     const source = frame.sourceSize ?? { w: frame.rect.w, h: frame.rect.h };
     const trim = frame.trimOffset ?? { x: 0, y: 0 };
-    const logicalHeight = 112;
+    // Match the walk cycle to the fighter's combat idle height, so nobody grows or shrinks when moving.
+    const combat = this.atlases.get(key) ?? this.enemyAtlases.get(key as EnemyAtlasKey);
+    const walkHeight = atlas.frames[0]?.rect.h ?? source.h;
+    const logicalHeight = combat?.frames[0] ? combat.frames[0].rect.h * (source.h / walkHeight) : 112;
     const logicalScale = (logicalHeight / source.h) * scale;
     const width = frame.rect.w * logicalScale;
     const height = frame.rect.h * logicalScale;
