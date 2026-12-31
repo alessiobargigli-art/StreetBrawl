@@ -1,5 +1,5 @@
 import { LANDING_MS, poseFor, trailAlpha } from './motion';
-import type { EnemySnapshot, PlayerInput, PlayerSnapshot, WorldSnapshot } from '../shared/protocol';
+import type { EnemySnapshot, PlayerInput, PlayerSnapshot, PropSnapshot, WorldSnapshot } from '../shared/protocol';
 import { SIMULATION_HZ } from '../shared/protocol';
 import { CHARACTERS, STAGES, type CharacterId, type MusicId } from '../shared/campaign';
 import type { CoopClient } from './CoopClient';
@@ -54,7 +54,7 @@ export class CoopGame extends EventTarget {
   private lastStage = 0;
   private lastPhase = '';
   private preloadPromise?: Promise<void>;
-  private static readonly ASSET_VERSION = '1.6.0-boss-walk';
+  private static readonly ASSET_VERSION = '1.7.0-stages-props';
 
   private readonly onClientMessage = (event: Event) => {
     const message = (event as CustomEvent).detail;
@@ -352,11 +352,15 @@ export class CoopGame extends EventTarget {
     const actors = [
       ...snapshot.players.map(player => ({ y: player.y, type: 'player' as const, data: player })),
       ...snapshot.enemies.map(enemy => ({ y: enemy.y, type: 'enemy' as const, data: enemy })),
+      // Carried props are drawn just after their carrier.
+      ...(snapshot.props ?? []).map(prop => ({ y: prop.y + (prop.state === 'held' ? 0.5 : 0), type: 'prop' as const, data: prop })),
     ].sort((a, b) => a.y - b.y);
 
     for (const actor of actors) {
       if (actor.type === 'player') {
         this.drawPlayer(actor.data, previousPlayers.get(actor.data.slot), alpha, camera, now, snapshot);
+      } else if (actor.type === 'prop') {
+        this.drawProp(actor.data, camera, alpha, snapshot);
       } else {
         this.drawEnemy(actor.data, previousEnemies.get(actor.data.id), alpha, camera, now, snapshot);
       }
@@ -365,6 +369,70 @@ export class CoopGame extends EventTarget {
     if (snapshot.phase === 'paused') this.overlay('PAUSA');
     else if (snapshot.phase === 'victory') this.overlay('NEON CORNER È SALVA!');
     else if (snapshot.phase === 'game-over') this.overlay('GAME OVER');
+  }
+
+  private drawProp(prop: PropSnapshot, camera: number, alpha: number, snapshot: WorldSnapshot) {
+    const before = this.previous?.props?.find(item => item.id === prop.id);
+    const holder = prop.holder === undefined ? undefined : snapshot.players.find(player => player.slot === prop.holder);
+    const holderBefore = this.previous?.players.find(player => player.slot === prop.holder);
+    const from = holder ? holderBefore ?? holder : before ?? prop;
+    const to = holder ?? prop;
+    const x = from.x + (to.x - from.x) * alpha - camera;
+    const y = from.y + (to.y - from.y) * alpha;
+    if (x < -80 || x > this.canvas.width + 80) return;
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.translate(x, y);
+    if (prop.state === 'broken') {
+      ctx.fillStyle = prop.kind === 'crate' ? '#9a6a3a' : '#7b8791';
+      for (let i = 0; i < 9; i++) {
+        const angle = i * 2.4;
+        ctx.save();
+        ctx.translate(Math.cos(angle) * (20 + i * 5), -12 + Math.sin(angle) * 16);
+        ctx.rotate(angle);
+        ctx.fillRect(-14, -3, 28, 7);
+        ctx.restore();
+      }
+      ctx.restore();
+      return;
+    }
+    if (prop.state !== 'held') {
+      ctx.fillStyle = 'rgba(0,0,0,.45)';
+      ctx.beginPath(); ctx.ellipse(0, 2, 34, 9, 0, 0, Math.PI * 2); ctx.fill();
+    }
+    const lift = prop.state === 'held' ? 148 : prop.state === 'thrown' ? prop.z * 90 : 0;
+    ctx.translate(0, -lift - 29);
+    if (prop.state === 'thrown') ctx.rotate(Math.sign(x - (from.x - camera) || 1) * (snapshot.tick * 0.5));
+    ctx.lineWidth = 4;
+    if (prop.kind === 'crate') {
+      ctx.fillStyle = '#a8713c'; ctx.strokeStyle = '#3d2614';
+      ctx.fillRect(-30, -29, 60, 58); ctx.strokeRect(-30, -29, 60, 58);
+      ctx.strokeStyle = '#6d4523'; ctx.lineWidth = 7;
+      ctx.strokeRect(-22, -21, 44, 42);
+      ctx.beginPath(); ctx.moveTo(-22, -21); ctx.lineTo(22, 21); ctx.stroke();
+    } else {
+      ctx.fillStyle = '#b5402f'; ctx.strokeStyle = '#3a120c';
+      ctx.beginPath();
+      ctx.moveTo(-23, -29);
+      ctx.quadraticCurveTo(-32, 0, -23, 29);
+      ctx.lineTo(23, 29);
+      ctx.quadraticCurveTo(32, 0, 23, -29);
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#c9d0d4';
+      ctx.fillRect(-27, -17, 54, 6); ctx.fillRect(-27, 12, 54, 6);
+      ctx.fillStyle = 'rgba(255,255,255,.25)';
+      ctx.fillRect(-15, -26, 7, 52);
+    }
+    ctx.restore();
+    const me = snapshot.players.find(player => player.slot === this.client.slot);
+    if (prop.state === 'idle' && me && Math.abs(me.x - prop.x) <= 74 && Math.abs(me.y - prop.y) <= 36) {
+      ctx.save();
+      ctx.font = 'bold 13px system-ui'; ctx.textAlign = 'center';
+      ctx.fillStyle = '#fff3a0'; ctx.strokeStyle = '#111'; ctx.lineWidth = 4;
+      ctx.strokeText('PUNCH: PRENDI', x, y - 74);
+      ctx.fillText('PUNCH: PRENDI', x, y - 74);
+      ctx.restore();
+    }
   }
 
   private drawBackground(stage: number, camera: number) {

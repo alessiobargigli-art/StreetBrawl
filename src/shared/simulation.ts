@@ -1,3 +1,4 @@
+import type { PropSnapshot } from './protocol';
 import {
   CHARACTERS,
   DEFAULT_CONTINUES_PER_PLAYER,
@@ -93,7 +94,10 @@ type PlayerRuntime = {
   hitStop?: number;
   knockVx?: number;
   plantedSwings?: number;
+  throwTicks?: number;
 };
+
+type SimProp = PropSnapshot & { vx: number; ticks: number; hits: Set<number> };
 
 type EnemyRuntime = {
   attackCooldown: number;
@@ -117,8 +121,16 @@ type EnemyRuntime = {
 
 const DT = 1 / 30;
 const WALK_SPEED = 230;
-const LANE_TOP = 470;
-const LANE_BOTTOM = 650;
+// Feet positions that sit on the painted ground of every stage.
+const LANE_TOP = 512;
+const LANE_BOTTOM = 668;
+const PROP_SPACING = 780;
+const PICKUP_RANGE = 74;
+const THROW_SPEED = 30;
+const PROPS = {
+  crate: { damage: 34, ticks: 17, targets: 1 },
+  barrel: { damage: 44, ticks: 24, targets: 4 },
+} as const;
 const VIEW_WIDTH = 1280;
 const ENEMY_SPEED = 105;
 const COOP_MAX_GAP = 920;
@@ -164,6 +176,7 @@ export class AuthoritativeSimulation {
   private players = new Map<PlayerSlot, PlayerRuntime>();
   private enemyRuntime = new Map<number, EnemyRuntime>();
   private triggered = new Set<string>();
+  private props: SimProp[] = [];
   private nextEnemyId = 1;
   private nextAttackId = 1;
   private bossSpawned = false;
@@ -298,6 +311,7 @@ export class AuthoritativeSimulation {
     this.spawnEncounters();
     this.tickEnemies();
     this.separateBodies();
+    this.tickProps();
     this.resolvePlayerAttacks();
     this.removeDefeated();
     this.updateCamera();
@@ -377,6 +391,32 @@ export class AuthoritativeSimulation {
       return;
     }
 
+    let carried = this.props.find(prop => prop.holder === p.slot);
+    if (rt.throwTicks) {
+      rt.throwTicks--;
+      rt.queuedPunch = rt.queuedKick = rt.queuedJump = false;
+      if (rt.throwTicks === 0) this.setPlayerState(p, 'idle', 'idle');
+      return;
+    }
+    if (carried) {
+      rt.queuedJump = false;
+      if (rt.queuedPunch || rt.queuedKick) {
+        rt.queuedPunch = rt.queuedKick = false;
+        this.throwProp(p, carried);
+        rt.throwTicks = 9;
+        this.setPlayerState(p, 'attack', 'throw');
+        return;
+      }
+    } else if (rt.queuedPunch && !rt.attack && rt.jumpTicks === 0 && !this.enemyInReach(p)) {
+      const prop = this.props.find(item => item.state === 'idle' && Math.abs(item.x - p.x) <= PICKUP_RANGE && Math.abs(item.y - p.y) <= 36);
+      if (prop) {
+        rt.queuedPunch = false;
+        prop.state = 'held';
+        prop.holder = p.slot;
+        carried = prop;
+      }
+    }
+
     if (rt.queuedJump && rt.jumpTicks === 0 && !rt.attack) {
       rt.queuedJump = false;
       rt.jumpTicks = JUMP_TICKS;
@@ -405,7 +445,7 @@ export class AuthoritativeSimulation {
 
     if (!rt.attack && (rt.input.moveX || rt.input.moveY)) rt.plantedSwings = 0;
     const stats = p.character ? CHARACTERS[p.character] : CHARACTERS.alex;
-    const speed = WALK_SPEED * (0.82 + stats.speed * 0.06) * (rt.attack ? 0.28 : 1);
+    const speed = WALK_SPEED * (0.82 + stats.speed * 0.06) * (rt.attack ? 0.28 : carried ? 0.75 : 1);
     const diagonal = rt.input.moveX && rt.input.moveY ? Math.SQRT1_2 : 1;
     if (rt.input.moveX !== 0) p.facing = rt.input.moveX > 0 ? 1 : -1;
     p.x += rt.input.moveX * speed * DT * diagonal;
@@ -432,6 +472,88 @@ export class AuthoritativeSimulation {
     if (p.z > 0) this.setPlayerState(p, 'jump', 'jump');
     else if (rt.input.moveX || rt.input.moveY) this.setPlayerState(p, 'walk', 'walk');
     else this.setPlayerState(p, 'idle', 'idle');
+  }
+
+  private enemyInReach(p: SimPlayer) {
+    return this.state.enemies.some(e => e.health > 0 && e.state !== 'down' && Math.abs(e.y - p.y) <= HIT_LANE &&
+      (e.x - p.x) * p.facing >= -10 && (e.x - p.x) * p.facing <= ATTACKS.punch.range);
+  }
+
+  private throwProp(p: SimPlayer, prop: SimProp) {
+    prop.state = 'thrown';
+    prop.holder = undefined;
+    prop.x = p.x + p.facing * 30;
+    prop.y = p.y;
+    prop.z = 1;
+    prop.vx = p.facing * THROW_SPEED;
+    prop.ticks = PROPS[prop.kind].ticks;
+    prop.hits.clear();
+  }
+
+  private dropProp(slot: PlayerSlot) {
+    for (const prop of this.props) {
+      if (prop.holder !== slot) continue;
+      prop.holder = undefined;
+      prop.state = 'idle';
+      prop.z = 0;
+    }
+  }
+
+  private placeProps() {
+    const width = STAGES[this.state.stage - 1].worldWidth;
+    const lanes = [545, 635, 590];
+    this.props = [];
+    for (let i = 0, x = 620; x < width - 900; i++, x += PROP_SPACING) {
+      this.props.push({ id: i + 1, kind: (i + this.state.stage) % 2 ? 'crate' : 'barrel', x, y: lanes[i % 3], z: 0, state: 'idle', vx: 0, ticks: 0, hits: new Set() });
+    }
+  }
+
+  private tickProps() {
+    for (const prop of this.props) {
+      if (prop.state === 'held') {
+        const p = this.state.players.find(player => player.slot === prop.holder);
+        if (!p || !p.connected || p.state === 'hurt' || p.state === 'down' || p.state === 'ko' || p.state === 'getup') {
+          this.dropProp(prop.holder!);
+          continue;
+        }
+        prop.x = p.x;
+        prop.y = p.y;
+      } else if (prop.state === 'thrown') {
+        const spec = PROPS[prop.kind];
+        prop.x += prop.vx;
+        prop.ticks--;
+        const flown = 1 - prop.ticks / spec.ticks;
+        prop.z = Math.max(0, 1 - flown * flown);
+        for (const enemy of this.state.enemies) {
+          const rt = this.enemyRuntime.get(enemy.id);
+          if (!rt || enemy.health <= 0 || prop.hits.has(enemy.id) || enemy.state.startsWith('entering')) continue;
+          if (Math.abs(enemy.x - prop.x) > 48 || Math.abs(enemy.y - prop.y) > 46) continue;
+          prop.hits.add(enemy.id);
+          this.smash(enemy, rt, Math.sign(prop.vx) as Facing, spec.damage);
+          if (prop.hits.size >= spec.targets) prop.ticks = 0;
+        }
+        if (prop.ticks <= 0) {
+          prop.state = 'broken';
+          prop.z = 0;
+          prop.ticks = 12;
+        }
+      } else if (prop.state === 'broken') {
+        prop.ticks--;
+      }
+    }
+    this.props = this.props.filter(prop => prop.state !== 'broken' || prop.ticks > 0);
+  }
+
+  private smash(enemy: SimEnemy, rt: EnemyRuntime, direction: Facing, damage: number) {
+    enemy.health = Math.max(0, enemy.health - damage);
+    if (enemy.kind.startsWith('boss:')) {
+      rt.knockVx = direction * 6;
+      return;
+    }
+    rt.windupTicks = rt.strikeTicks = rt.hurtTicks = rt.getupTicks = 0;
+    rt.knockVx = direction * 18;
+    rt.downTicks = enemy.health <= 0 ? DEATH_TICKS : ENEMY_DOWN_TICKS;
+    this.setEnemyState(enemy, 'down', 'down');
   }
 
   private constrainCoopParty() {
@@ -512,6 +634,7 @@ export class AuthoritativeSimulation {
   }
 
   private spawnEnemy(kind: string, x: number, y: number, side: 'left' | 'right' = 'right', boss = false) {
+    y = Math.max(LANE_TOP, Math.min(LANE_BOTTOM, y));
     const id = this.nextEnemyId++;
     const base = boss ? BOSS_HEALTH : kind === 'heavy' ? 100 : kind === 'ripper' ? 70 : 55;
     const party = boss && this.state.players.filter(p => p.connected).length > 1 ? COOP_BOSS_HEALTH : 1;
@@ -959,6 +1082,7 @@ export class AuthoritativeSimulation {
   }
 
   private resetStageRuntime() {
+    this.placeProps();
     this.state.enemies = [];
     this.triggered.clear();
     this.enemyRuntime.clear();
@@ -981,6 +1105,7 @@ export class AuthoritativeSimulation {
       rt.combo = 0;
       rt.comboUntil = 0;
       rt.plantedSwings = 0;
+      rt.throwTicks = 0;
       rt.hitStop = 0;
       rt.knockVx = 0;
       this.players.set(p.slot, rt);
@@ -999,6 +1124,7 @@ export class AuthoritativeSimulation {
       cameraX: this.state.cameraX,
       players: this.state.players.map(p => ({ ...p })),
       enemies: this.state.enemies.map(e => ({ ...e })),
+      props: this.props.map(({ id, kind, x, y, z, state, holder }) => ({ id, kind, x, y, z, state, holder })),
     };
   }
 }

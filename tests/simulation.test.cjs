@@ -78,3 +78,27 @@ test('a hit stuns the enemy and the third one knocks it down', () => {
   punch();
   assert.equal(enemy.state, 'down');
 });
+
+test('a crate can be picked up and thrown to knock an enemy down', () => {
+  const { sim, p, enemy } = duel();
+  const prop = sim.props[0];
+  enemy.x = p.x + 300;
+  enemy.health = 200;
+  prop.x = p.x + 40;
+  prop.y = p.y;
+  const rt = sim.players.get(0);
+  rt.queuedPunch = true;
+  sim.tick();
+  assert.equal(prop.state, 'held');
+  rt.queuedPunch = true;
+  for (let i = 0; i < 14; i++) sim.tick();
+  assert.ok(enemy.health < 200);
+  assert.equal(enemy.state, 'down');
+});
+
+test('fighters stay on the walkable ground', () => {
+  const sim = started(0);
+  sim.applyInput(0, { seq: 1, clientTime: 0, moveX: 0, moveY: -1, punch: false, kick: false, jump: false });
+  for (let i = 0; i < 90; i++) sim.tick();
+  assert.equal(sim.state.players[0].y, 512);
+});

@@ -55,6 +55,17 @@ export interface EnemySnapshot {
   actionStartedTick: number;
 }
 
+export interface PropSnapshot {
+  id: number;
+  kind: 'crate' | 'barrel';
+  x: number;
+  y: number;
+  /** Height above the ground, 0..1. */
+  z: number;
+  state: 'idle' | 'held' | 'thrown' | 'broken';
+  holder?: PlayerSlot;
+}
+
 export interface WorldSnapshot {
   type: 'snapshot';
   protocol: typeof PROTOCOL_VERSION;
@@ -66,6 +77,7 @@ export interface WorldSnapshot {
   cameraX: number;
   players: PlayerSnapshot[];
   enemies: EnemySnapshot[];
+  props?: PropSnapshot[];
 }
 
 export interface GameEvent {
