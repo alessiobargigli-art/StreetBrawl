@@ -1,3 +1,4 @@
+import { LANDING_MS, poseFor, trailAlpha } from './motion';
 import type { EnemySnapshot, PlayerInput, PlayerSnapshot, WorldSnapshot } from '../shared/protocol';
 import { SIMULATION_HZ } from '../shared/protocol';
 import { CHARACTERS, STAGES, type CharacterId, type MusicId } from '../shared/campaign';
@@ -40,6 +41,8 @@ export class CoopGame extends EventTarget {
   private lastInputAt = 0;
   private images = new Map<string, HTMLImageElement>();
   private atlases = new Map<string, Atlas>();
+  private motion = new Map<string, { state: string; since: number; landed: boolean }>();
+  private dust: Array<{ x: number; y: number; born: number; size: number }> = [];
   private impacts = new Map<string, { health: number; until: number }>();
   private movementAtlases = new Map<MovementKey, Atlas>();
   private enemyAtlases = new Map<EnemyAtlasKey, Atlas>();
@@ -47,7 +50,7 @@ export class CoopGame extends EventTarget {
   private lastStage = 0;
   private lastPhase = '';
   private preloadPromise?: Promise<void>;
-  private static readonly ASSET_VERSION = '1.3.0-combat-feel';
+  private static readonly ASSET_VERSION = '1.4.0-animations';
 
   private readonly onClientMessage = (event: Event) => {
     const message = (event as CustomEvent).detail;
@@ -341,6 +344,7 @@ export class CoopGame extends EventTarget {
     this.drawBackground(snapshot.stage, camera);
     this.drawTelegraphs(snapshot, camera, now);
     this.drawHud(snapshot);
+    this.drawDust(camera, now);
 
     const actors = [
       ...snapshot.players.map(player => ({ y: player.y, type: 'player' as const, data: player })),
@@ -464,6 +468,7 @@ export class CoopGame extends EventTarget {
     ctx.save();
     if (hit) ctx.filter = 'brightness(2.1)';
     ctx.scale(player.facing, 1);
+    const trail = this.animate(`player:${player.slot}`, player.state, player.action, player.actionStartedTick, player.slot, true, xw, y, now, snapshot);
     const movementAnimation = player.state === 'jump' ? 'jump' : player.state === 'walk' ? 'walk' : null;
     const movementDrawn = movementAnimation
       ? this.drawMovementAtlas(key, movementAnimation, `player:${player.slot}`, now, 1.35, snapshot)
@@ -471,6 +476,7 @@ export class CoopGame extends EventTarget {
     if (!movementDrawn && !this.drawAtlas(key, player.state, player.action, player.actionStartedTick, now, 1.35, snapshot)) {
       this.drawLegacy('alex', player.state, player.action, player.actionStartedTick, now, snapshot);
     }
+    if (trail) this.swing(player.action, trail);
     ctx.restore();
     if (hit) this.spark(0, -92);
     ctx.strokeStyle = own ? '#fff3a0' : '#b7ffd0'; ctx.lineWidth = own ? 3 : 2;
@@ -497,6 +503,8 @@ export class CoopGame extends EventTarget {
       ctx.filter = 'brightness(2.1)';
     }
     ctx.scale(enemy.facing, 1);
+    if (enemy.health <= 0) ctx.globalAlpha = 0.35 + 0.35 * Math.abs(Math.sin(now / 45));
+    const trail = this.animate(`enemy:${enemy.id}`, enemy.state, enemy.action, enemy.actionStartedTick, enemy.id, !!bossName, xw, y, now, snapshot);
     let imported = (['roxy', 'switch', 'rivet', 'crane'] as string[]).includes(bossName) &&
       this.drawAtlas(bossName, enemy.state, enemy.action, enemy.actionStartedTick, now, 1.4, snapshot);
     if (!enemy.kind.startsWith('boss:')) {
@@ -511,6 +519,7 @@ export class CoopGame extends EventTarget {
       const key = enemy.kind.startsWith('boss:') ? (bossName === 'dock-master' ? 'dock-master' : 'bruno') : enemy.kind === 'ripper' ? 'ripper' : 'thug';
       this.drawLegacy(key, enemy.state, enemy.action, enemy.actionStartedTick, now, snapshot);
     }
+    if (trail) this.swing(enemy.action, trail);
     ctx.restore();
     if (struck) this.spark(-enemy.facing * -8, -92);
     ctx.fillStyle = '#111'; ctx.fillRect(-35, -166, 70, 7);
@@ -546,6 +555,70 @@ export class CoopGame extends EventTarget {
     ctx.fill();
     ctx.stroke();
     ctx.restore();
+  }
+
+  /** Applies the procedural pose to the current transform; returns the swing trail strength. */
+  private animate(key: string, state: string, action: string, startedTick: number, seed: number, lying: boolean, worldX: number, worldY: number, now: number, snapshot: WorldSnapshot) {
+    const interpolation = snapshot.phase === 'paused' ? 0 : Math.max(0, now - this.latestAt);
+    const ms = Math.max(0, snapshot.tick - startedTick) * (1000 / SIMULATION_HZ) + interpolation;
+    const idleClock = state === 'idle' ? now : ms;
+    const previous = this.motion.get(key);
+    const changed = previous?.state !== state;
+    const track = changed ? { state, since: now, landed: false } : previous!;
+    if (changed && previous?.state === 'jump') this.puff(worldX, worldY, now, 1);
+    if ((state === 'down' || state === 'ko') && !track.landed && ms >= LANDING_MS) {
+      track.landed = true;
+      this.puff(worldX, worldY, now, 1.5);
+    }
+    if (state === 'walk' && now - track.since > 260) {
+      track.since = now;
+      this.puff(worldX, worldY, now, 0.45);
+    }
+    this.motion.set(key, track);
+    const pose = poseFor(state, action, idleClock, seed, lying);
+    this.ctx.translate(pose.dx, pose.dy);
+    this.ctx.rotate(pose.rot);
+    this.ctx.scale(pose.sx, pose.sy);
+    return trailAlpha(state, action, ms);
+  }
+
+  private swing(action: string, strength: number) {
+    const ctx = this.ctx;
+    const kick = action === 'kick';
+    ctx.save();
+    ctx.globalAlpha = strength * 0.75;
+    ctx.strokeStyle = '#fff6c8';
+    ctx.lineCap = 'round';
+    ctx.lineWidth = kick ? 9 : 6;
+    for (let i = 0; i < 3; i++) {
+      ctx.beginPath();
+      if (kick) ctx.arc(8, -86, 58 + i * 11, -0.9 + i * 0.12, 0.35 - i * 0.1);
+      else {
+        ctx.moveTo(26 + i * 8, -104 + i * 11);
+        ctx.lineTo(78 - i * 6, -104 + i * 11);
+      }
+      ctx.stroke();
+      ctx.lineWidth *= 0.6;
+    }
+    ctx.restore();
+  }
+
+  private puff(x: number, y: number, born: number, size: number) {
+    this.dust.push({ x, y, born, size });
+  }
+
+  private drawDust(camera: number, now: number) {
+    const ctx = this.ctx;
+    this.dust = this.dust.filter(d => now - d.born < 380);
+    for (const d of this.dust) {
+      const t = (now - d.born) / 380;
+      ctx.fillStyle = `rgba(205,195,180,${0.45 * (1 - t)})`;
+      for (const side of [-1, 1]) {
+        ctx.beginPath();
+        ctx.ellipse(d.x - camera + side * (14 + 34 * t) * d.size, d.y + 6 - 10 * t, (6 + 10 * t) * d.size, (4 + 6 * t) * d.size, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
   }
 
   private shadow() {
